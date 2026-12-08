@@ -533,7 +533,9 @@ def remove_duplicate_ratings(ratings: pd.DataFrame) -> pd.DataFrame:
   ratings = pd.DataFrame(ratings.drop_duplicates())
 
   numRatings = len(ratings)
-  numUniqueRaterIdNoteIdPairs = len(ratings.groupby([c.raterParticipantIdKey, c.noteIdKey]).head(1))
+  numUniqueRaterIdNoteIdPairs = int(
+    (~ratings.duplicated(subset=[c.raterParticipantIdKey, c.noteIdKey])).sum()
+  )
   assert (
     numRatings == numUniqueRaterIdNoteIdPairs
   ), f"Only {numUniqueRaterIdNoteIdPairs} unique raterId,noteId pairs but {numRatings} ratings"
@@ -553,7 +555,7 @@ def remove_duplicate_notes(notes: pd.DataFrame) -> pd.DataFrame:
   notes = pd.DataFrame(notes.drop_duplicates())
 
   numNotes = len(notes)
-  numUniqueNotes = len(np.unique(notes[c.noteIdKey]))
+  numUniqueNotes = notes[c.noteIdKey].nunique(dropna=False)
   assert (
     numNotes == numUniqueNotes
   ), f"Found only {numUniqueNotes} unique noteIds out of {numNotes} notes"
@@ -676,8 +678,8 @@ def preprocess_data(
       "Num Ratings: %d, Num Unique Notes Rated: %d, Num Unique Raters: %d"
       % (
         len(ratings),
-        len(np.unique(ratings[c.noteIdKey])),
-        len(np.unique(ratings[c.raterParticipantIdKey])),
+        ratings[c.noteIdKey].nunique(dropna=False),
+        ratings[c.raterParticipantIdKey].nunique(dropna=False),
       )
     )
   return notes, ratings, noteStatusHistory

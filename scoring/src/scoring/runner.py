@@ -347,6 +347,7 @@ def _run_prescoring_phase(args, dataLoader=None):
     prescoringMetaOutput,
     _prescoringScoredNotes,
     empiricalTotals,
+    empiricalCurves,
   ) = run_prescoring(
     args,
     notes=notes,
@@ -377,6 +378,12 @@ def _run_prescoring_phase(args, dataLoader=None):
   joblib.dump(prescoringPcrhClassifier, os.path.join(idir, "pcrh_classifier.joblib"))
   joblib.dump(prescoringMetaOutput, os.path.join(idir, "prescoring_meta_output.joblib"))
   empiricalTotals.to_parquet(os.path.join(idir, "empirical_totals.parquet"))
+  curvesToWrite = empiricalCurves
+  if len(curvesToWrite) > 0 and c.noteIdKey not in curvesToWrite.columns:
+    curvesToWrite = curvesToWrite.reset_index()
+    if c.noteIdKey not in curvesToWrite.columns:
+      curvesToWrite = curvesToWrite.rename(columns={curvesToWrite.columns[0]: c.noteIdKey})
+  curvesToWrite.to_parquet(os.path.join(idir, "empirical_curves.parquet"))
 
   logger.info("Prescoring phase complete.")
 
@@ -399,6 +406,13 @@ def _run_final_phase(args, dataLoader=None):
   prescoringPcrhClassifier = joblib.load(os.path.join(idir, "pcrh_classifier.joblib"))
   prescoringMetaOutput = joblib.load(os.path.join(idir, "prescoring_meta_output.joblib"))
   empiricalTotals = pd.read_parquet(os.path.join(idir, "empirical_totals.parquet"))
+  empiricalCurvesPath = os.path.join(idir, "empirical_curves.parquet")
+  if os.path.exists(empiricalCurvesPath):
+    empiricalCurves = pd.read_parquet(empiricalCurvesPath)
+    if c.noteIdKey in empiricalCurves.columns:
+      empiricalCurves = empiricalCurves.set_index(c.noteIdKey)
+  else:
+    empiricalCurves = pd.DataFrame()
 
   notes, ratings, statusHistory, userEnrollment, reverseIdMapping, dataLoader = _load_data(
     args,
@@ -436,6 +450,7 @@ def _run_final_phase(args, dataLoader=None):
     previousAuxiliaryNoteInfo=previousAuxiliaryNoteInfo,
     previousRatingCutoffTimestampMillis=getattr(args, "previous_rating_cutoff_millis", None),
     empiricalTotals=empiricalTotals,
+    empiricalCurves=empiricalCurves,
     maxWorkers=args.maxWorkers,
     # LocalDataLoader.get_data() already ran preprocess_data.
     inputsPreprocessed=True,

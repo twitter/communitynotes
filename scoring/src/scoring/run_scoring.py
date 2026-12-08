@@ -5,6 +5,7 @@ merges results and computes contribution statistics for users.  run_scoring shou
 intergrated into main files for execution in internal and external environments.
 """
 import concurrent.futures
+import contextlib
 import copy
 import gc
 import io
@@ -15,8 +16,9 @@ from multiprocessing import shared_memory  # type: ignore
 import os
 import resource
 import sys
+import tempfile
 import time
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from . import constants as c, contributor_state, note_ratings, note_status_history, scoring_rules
 from .constants import FinalScoringArgs, ModelResult, PrescoringArgs, ScoringArgs
@@ -28,7 +30,13 @@ from .gaussian_group_scorer import (
   GaussianGroupScorer,
   coreGroupScoringGroup,
 )
-from .gaussian_scorer import GaussianScorer, compute_empirical_prior_df
+from .gaussian_scorer import (
+  GaussianScorer,
+  attach_empirical_prior_rater_factors,
+  compute_empirical_prior_curves,
+  compute_empirical_prior_df,
+  select_crnh_notes_for_empirical_prior,
+)
 from .gaussian_topic_scorer import GaussianTopicScorer
 from .matrix_factorization.normalized_loss import NormalizedLossHyperparameters
 from .mf_core_scorer import MFCoreScorer
@@ -76,6 +84,8 @@ from .topic_model import TopicModel
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import sklearn
 
 
@@ -349,19 +359,17 @@ def _load_data_from_shared_memory_parallelizable(
   Load data from shared memory into the scoringArgs object. This function is designed to be run
   in a multiprocessing pool.
   """
-  scoringArgs.noteTopics = get_df_from_shared_memory(scoringArgsSharedMemory.noteTopics)
-  scoringArgs.ratings = get_df_from_shared_memory(scoringArgsSharedMemory.ratings)
-  scoringArgs.noteStatusHistory = get_df_from_shared_memory(
-    scoringArgsSharedMemory.noteStatusHistory
-  )
-  scoringArgs.userEnrollment = get_df_from_shared_memory(scoringArgsSharedMemory.userEnrollment)
+  scoringArgs.noteTopics = _get_worker_df(scoringArgsSharedMemory.noteTopics)
+  scoringArgs.ratings = _get_worker_df(scoringArgsSharedMemory.ratings)
+  scoringArgs.noteStatusHistory = _get_worker_df(scoringArgsSharedMemory.noteStatusHistory)
+  scoringArgs.userEnrollment = _get_worker_df(scoringArgsSharedMemory.userEnrollment)
 
   if type(scoringArgs) == FinalScoringArgs:
     assert type(scoringArgsSharedMemory) == c.FinalScoringArgsSharedMemory
-    scoringArgs.prescoringNoteModelOutput = get_df_from_shared_memory(
+    scoringArgs.prescoringNoteModelOutput = _get_worker_df(
       scoringArgsSharedMemory.prescoringNoteModelOutput
     )
-    scoringArgs.prescoringRaterModelOutput = get_df_from_shared_memory(
+    scoringArgs.prescoringRaterModelOutput = _get_worker_df(
       scoringArgsSharedMemory.prescoringRaterModelOutput
     )
   return scoringArgs
@@ -522,14 +530,91 @@ def get_df_from_shared_memory(
     return pd.read_parquet(buf, dtype_backend="pyarrow")
 
 
+# Rows per record batch in memory-mapped worker inputs: the chunk length pyarrow produces when
+# reading the shared memory parquet copy, so Arrow kernels that work chunk by chunk (e.g. float
+# sums) see the same chunk boundaries on both paths.
+_MEMORY_MAPPED_ROWS_PER_BATCH = 131072
+
+
+def _arrow_schema_after_parquet_round_trip(table: pa.Table) -> pa.Schema:
+  """Schema `table` would come back with from parquet (e.g. dictionary indices widen to int32)."""
+  with io.BytesIO() as buf:
+    pq.write_table(table.slice(0, 0), buf)
+    buf.seek(0)
+    return pq.read_schema(buf)
+
+
+def save_df_to_memory_mapped_file(df: pd.DataFrame, path: str) -> c.MemoryMappedDataframeInfo:
+  """
+  Alternative to save_df_to_shared_memory: writes the df to `path` as an uncompressed Arrow file
+  for get_df_from_memory_mapped_file. Workers map the file instead of each decoding a private
+  copy, so they share one copy of the data through the page cache.
+  """
+  table = pa.Table.from_pandas(df)
+  table = table.cast(_arrow_schema_after_parquet_round_trip(table))
+  batches = table.to_batches(max_chunksize=_MEMORY_MAPPED_ROWS_PER_BATCH)
+  if not batches:
+    # A frame without rows comes back from parquet with one empty chunk per column.
+    batches = [pa.RecordBatch.from_pylist([], schema=table.schema)]
+  with pa.OSFile(path, "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+    for batch in batches:
+      writer.write_batch(batch)
+  logger.info(f"Wrote memory-mapped worker input {path}: {os.path.getsize(path) / 2**30:.2f} GB")
+  return c.MemoryMappedDataframeInfo(path=path)
+
+
+def get_df_from_memory_mapped_file(
+  memoryMappedDfInfo: c.MemoryMappedDataframeInfo,
+) -> pd.DataFrame:
+  """
+  Intended to be called from a process within a multiprocessing pool in parallel.
+  Returns the same frame get_df_from_shared_memory would, backed by the mapped file rather than
+  by memory private to this process.
+  """
+  table = pa.ipc.open_file(pa.memory_map(memoryMappedDfInfo.path, "r")).read_all()
+  return table.to_pandas(types_mapper=pd.ArrowDtype)
+
+
+def _get_worker_df(workerDfInfo: c.WorkerDataframeInfo) -> pd.DataFrame:
+  if isinstance(workerDfInfo, c.MemoryMappedDataframeInfo):
+    return get_df_from_memory_mapped_file(workerDfInfo)
+  return get_df_from_shared_memory(workerDfInfo)
+
+
+@contextlib.contextmanager
+def _worker_input_mmap_dir(args) -> Iterator[Optional[str]]:
+  """
+  Yields a scratch directory for memory-mapped worker inputs, removed on exit, when
+  --workerInputMmapDir is set. Yields None otherwise, in which case inputs go through shared memory.
+  """
+  parentDir = getattr(args, "workerInputMmapDir", None)
+  if not parentDir:
+    yield None
+    return
+  # Absolute, so worker processes resolve the files regardless of their working directory.
+  with tempfile.TemporaryDirectory(
+    prefix="scoring_worker_inputs_", dir=os.path.abspath(parentDir)
+  ) as mmapDir:
+    yield mmapDir
+
+
 def _save_dfs_to_shared_memory(
   scoringArgs: ScoringArgs,
+  mmapDir: Optional[str] = None,
 ) -> Tuple[List[shared_memory.SharedMemory], c.ScoringArgsSharedMemory]:
   """
-  Save large dfs to shared memory. Called before beginning multiprocessing.
+  Save large dfs for worker processes. Called before beginning multiprocessing.
+
+  Dfs go to shared memory as parquet, or to memory-mapped files under mmapDir when it is set.
   """
   shms: List[shared_memory.SharedMemory] = []
-  noteTopics = save_df_to_shared_memory(scoringArgs.noteTopics, shms)
+
+  def save(name: str, df: pd.DataFrame) -> c.WorkerDataframeInfo:
+    if mmapDir is not None:
+      return save_df_to_memory_mapped_file(df, os.path.join(mmapDir, f"{name}.arrow"))
+    return save_df_to_shared_memory(df, shms)
+
+  noteTopics = save("noteTopics", scoringArgs.noteTopics)
   # Order ratings by highVolumeRaterKey so that later we can split ratings
   # to remove ratings from high volume users without having to make a copy.
   # Prune columns before sorting so the sort copies only the kept columns; the multi-key sort is
@@ -549,17 +634,17 @@ def _save_dfs_to_shared_memory(
     + c.notHelpfulTagsTSVOrder
     + c.helpfulTagsTSVOrder,
   ).sort_values([c.highVolumeRaterKey, c.correlatedRaterKey], ascending=True)
-  ratings = save_df_to_shared_memory(sortedRatings, shms)
+  ratings = save("ratings", sortedRatings)
   del sortedRatings
-  noteStatusHistory = save_df_to_shared_memory(scoringArgs.noteStatusHistory, shms)
-  userEnrollment = save_df_to_shared_memory(scoringArgs.userEnrollment, shms)
+  noteStatusHistory = save("noteStatusHistory", scoringArgs.noteStatusHistory)
+  userEnrollment = save("userEnrollment", scoringArgs.userEnrollment)
 
   if type(scoringArgs) == FinalScoringArgs:
-    prescoringNoteModelOutput = save_df_to_shared_memory(
-      scoringArgs.prescoringNoteModelOutput, shms
+    prescoringNoteModelOutput = save(
+      "prescoringNoteModelOutput", scoringArgs.prescoringNoteModelOutput
     )
-    prescoringRaterModelOutput = save_df_to_shared_memory(
-      scoringArgs.prescoringRaterModelOutput, shms
+    prescoringRaterModelOutput = save(
+      "prescoringRaterModelOutput", scoringArgs.prescoringRaterModelOutput
     )
     return shms, c.FinalScoringArgsSharedMemory(
       noteTopics,
@@ -617,12 +702,11 @@ def _run_scorers(
     except ImportError:
       pass
 
-    shms, scoringArgsSharedMemory = _save_dfs_to_shared_memory(scoringArgs)
-
-    with concurrent.futures.ProcessPoolExecutor(
+    with _worker_input_mmap_dir(args) as mmapDir, concurrent.futures.ProcessPoolExecutor(
       mp_context=multiprocessing.get_context("forkserver"),
       max_workers=maxWorkers,
     ) as executor:
+      shms, scoringArgsSharedMemory = _save_dfs_to_shared_memory(scoringArgs, mmapDir)
       logger.info(f"Starting parallel scorer execution with {len(scorers)} scorers.")
       # Pass mostly-empty scoringArgs: the data is too large to be copied in-memory to
       # each process, so must be re-loaded from disk by every scorer's dataLoader.
@@ -1016,16 +1100,6 @@ def meta_score(
           crnhCoverage=True,
         )
       )
-    # Core-group (21) Gaussian NMR veto: listed after GAUSSIAN_MODEL so it can
-    # demote CRH promoted by main GaussianScorer when the group-21 model disagrees.
-    if enabledScorers is None or Scorers.GaussianGroupScorer in enabledScorers:
-      rules.append(
-        scoring_rules.ApplyNMRGroupModelResult(
-          RuleID[f"GROUP_MODEL_{coreGroupScoringGroup}_NMR"],
-          {RuleID.EXPANSION_MODEL, RuleID.CORE_MODEL},
-          coreGroupScoringGroup,
-        )
-      )
     if enabledScorers is None or Scorers.GaussianCoreWithTopicsScorer in enabledScorers:
       rules.append(
         scoring_rules.ApplyCoverageModelResult(
@@ -1034,6 +1108,17 @@ def meta_score(
           c.gaussianCoreWithTopicsRatingStatusKey,
           checkFirmReject=True,
           crnhCoverage=True,
+        )
+      )
+    # Core-group (21) Gaussian NMR veto: listed after GAUSSIAN_MODEL and
+    # GAUSSIAN_CORE_WITH_TOPICS_MODEL so it can demote CRH promoted by either Gaussian
+    # scorer when the group-21 model disagrees.
+    if enabledScorers is None or Scorers.GaussianGroupScorer in enabledScorers:
+      rules.append(
+        scoring_rules.ApplyNMRGroupModelResult(
+          RuleID[f"GROUP_MODEL_{coreGroupScoringGroup}_NMR"],
+          {RuleID.EXPANSION_MODEL, RuleID.CORE_MODEL},
+          coreGroupScoringGroup,
         )
       )
     if enabledScorers is None or Scorers.MFTopicScorer in enabledScorers:
@@ -1562,6 +1647,7 @@ def run_prescoring(
   enableNmrDueToMinStableCrhTime: bool = True,
   previousRatingCutoffTimestampMillis: Optional[int] = None,
   maxWorkers: Optional[int] = None,
+  ratingsHandoff: Optional[List[pd.DataFrame]] = None,
 ) -> Tuple[
   pd.DataFrame,
   pd.DataFrame,
@@ -1571,7 +1657,18 @@ def run_prescoring(
   c.PrescoringMetaOutput,
   pd.DataFrame,
   pd.DataFrame,
+  pd.DataFrame,
 ]:
+  """
+  Args:
+    ratingsHandoff: alternative to `ratings` (pass ratings=None): a one-element list whose frame
+      is popped, so the caller keeps no reference and the unfiltered frame is freed once post
+      selection similarity filtering derives its copy. A frame passed directly as an argument
+      stays referenced by the caller's frame until this function returns.
+  """
+  if ratingsHandoff is not None:
+    assert ratings is None, "Pass ratings either directly or via ratingsHandoff, not both."
+    ratings = ratingsHandoff.pop()
   logger.info("logging environment variables")
   for k, v in os.environ.items():
     print(f"{k}: {v}")
@@ -1698,6 +1795,13 @@ def run_prescoring(
       notes[c.createdAtMillisKey]
       >= (pd.to_datetime(currentTime, unit="s") - pd.DateOffset(years=1)).value / 1e6
     ]
+    logger.info(f"notes in lookback window {len(priorNotes)}")
+    # Empirical priors are used only on the CRNH path, so restrict candidates to
+    # notes currently scored as CRNH by the model — not notes whose CRNH status
+    # comes from ScoringDriftGuard (a locked historical outcome).
+    crnhNoteIds = select_crnh_notes_for_empirical_prior(noteStatusHistory)
+    priorNotes = priorNotes[priorNotes[c.noteIdKey].isin(crnhNoteIds)]
+    logger.info(f"CRNH notes (excluding ScoringDriftGuard) in lookback window {len(priorNotes)}")
     priorRatings = ratings[ratings[c.noteIdKey].isin(priorNotes[c.noteIdKey])]
     ratingCounts = (
       priorRatings[[c.noteIdKey, c.raterParticipantIdKey]].groupby(c.noteIdKey).agg("count")
@@ -1725,16 +1829,20 @@ def run_prescoring(
     priorRatings[c.raterParticipantIdKey] = priorRatings[c.raterParticipantIdKey].astype(
       prescoringRaterModelOutput[c.raterParticipantIdKey].dtype
     )
-    priorRatings = (
-      priorRatings[[c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey]]
-      .merge(
-        prescoringRaterModelOutput[[c.raterParticipantIdKey, c.internalRaterFactor1Key]],
-        on=c.raterParticipantIdKey,
-      )
-      .dropna()
-    )
+    priorRatings = attach_empirical_prior_rater_factors(priorRatings, prescoringRaterModelOutput)
+    logger.info(f"empirical prior ratings with MFCoreScorer rater factors {len(priorRatings)}")
 
-    empiricalTotals = compute_empirical_prior_df(priorRatings)
+    if len(priorRatings) == 0:
+      logger.info("No ratings remaining for empirical prior; writing empty empiricalTotals.")
+      empiricalTotals = pd.DataFrame()
+      empiricalCurves = pd.DataFrame()
+    else:
+      empiricalTotals = compute_empirical_prior_df(priorRatings)
+      candidateRatings = priorRatings[priorRatings[c.noteIdKey].isin(empiricalTotals.index)]
+      empiricalCurves = compute_empirical_prior_curves(candidateRatings)
+    logger.info(
+      f"empirical prior candidate notes: {len(empiricalTotals)}, curves: {len(empiricalCurves)}"
+    )
 
   # Prescoring itself is now done. We will not run final_note_scoring to check note status flips.
   if checkFlips:
@@ -1747,6 +1855,10 @@ def run_prescoring(
     notesToRescoreSet = set(noteStatusHistoryToRescore[c.noteIdKey])
     ratingsToRescore = ratings[ratings["noteId"].isin(notesToRescoreSet)].copy()
     notesToRescore = notes[notes["noteId"].isin(notesToRescoreSet)].copy()
+    # Flip checking only scores the unlocked subset, so release the full frame before the final
+    # scoring workers start.
+    del ratings
+    gc.collect()
 
     scoredNotes, _, _, _ = run_final_note_scoring(
       args,
@@ -1769,6 +1881,7 @@ def run_prescoring(
       enableNmrDueToMinStableCrhTime=enableNmrDueToMinStableCrhTime,
       previousRatingCutoffTimestampMillis=previousRatingCutoffTimestampMillis,
       empiricalTotals=empiricalTotals,
+      empiricalCurves=empiricalCurves,
     )
   else:
     scoredNotes = None
@@ -1782,6 +1895,7 @@ def run_prescoring(
     prescoringMetaOutput,
     scoredNotes,
     empiricalTotals,
+    empiricalCurves,
   )
 
 
@@ -2063,6 +2177,7 @@ def run_final_note_scoring(
   enableNmrDueToMinStableCrhTime: bool = True,
   maxWorkers: Optional[int] = None,
   empiricalTotals: Optional[pd.DataFrame] = None,
+  empiricalCurves: Optional[pd.DataFrame] = None,
   pcrhClassifier: Optional[PCRHModel] = None,
   pcrhRespectFirmReject: bool = True,
   notesToRescore: Optional[c.NotesToRescore] = None,
@@ -2392,6 +2507,7 @@ def run_final_note_scoring(
       prescoringRaterModelOutput=prescoringRaterModelOutput,
       prescoringMetaOutput=prescoringMetaOutput,
       empiricalTotals=empiricalTotals,
+      empiricalCurves=empiricalCurves,
     ),
     runParallel=runParallel,
     dataLoader=dataLoader,
@@ -2620,6 +2736,7 @@ def run_scoring(
         c.PrescoringMetaOutput,
         Optional[pd.DataFrame],
         Optional[pd.DataFrame],
+        Optional[pd.DataFrame],
       ],
       None,
     ]
@@ -2702,6 +2819,7 @@ def run_scoring(
     prescoringMetaOutput,
     prescoringScoredNotes,
     empiricalTotals,
+    empiricalCurves,
   ) = run_prescoring(
     args,
     notes=prescoringNotesInput,
@@ -2730,6 +2848,7 @@ def run_scoring(
         prescoringMetaOutput,
         prescoringScoredNotes,
         empiricalTotals,
+        empiricalCurves,
       )
   logger.info("Starting final scoring")
 
@@ -2757,6 +2876,7 @@ def run_scoring(
     previousAuxiliaryNoteInfo=previousAuxiliaryNoteInfo,
     previousRatingCutoffTimestampMillis=previousRatingCutoffTimestampMillis,
     empiricalTotals=empiricalTotals,
+    empiricalCurves=empiricalCurves,
     maxWorkers=maxWorkers,
   )
 
