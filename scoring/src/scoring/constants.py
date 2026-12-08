@@ -4,7 +4,7 @@ from enum import Enum
 import logging
 import os
 import time
-from typing import Dict, Optional, Set
+from typing import Dict, Optional, Set, Union
 
 import numpy as np
 import pandas as pd
@@ -179,6 +179,9 @@ class GaussianParams:
   clipUpper: float = 0.8
   flip: bool = False
   normalize: bool = True
+  # Averaged across quantiles, an empirical prior's share of a note's curve may be at most this
+  # multiple of the ratings' share. None lets the prior replace the smoothing value outright.
+  empiricalPriorMaxDataRatio: Optional[float] = 0.5
 
 
 gaussianCrhParams = GaussianParams()
@@ -1261,11 +1264,20 @@ class SharedMemoryDataframeInfo:
 
 
 @dataclass
+class MemoryMappedDataframeInfo:
+  path: str
+
+
+# How a worker process finds a dataframe the parent saved for it.
+WorkerDataframeInfo = Union[SharedMemoryDataframeInfo, MemoryMappedDataframeInfo]
+
+
+@dataclass
 class ScoringArgsSharedMemory:
-  noteTopics: SharedMemoryDataframeInfo
-  ratings: SharedMemoryDataframeInfo
-  noteStatusHistory: SharedMemoryDataframeInfo
-  userEnrollment: SharedMemoryDataframeInfo
+  noteTopics: WorkerDataframeInfo
+  ratings: WorkerDataframeInfo
+  noteStatusHistory: WorkerDataframeInfo
+  userEnrollment: WorkerDataframeInfo
 
 
 @dataclass
@@ -1275,8 +1287,8 @@ class PrescoringArgsSharedMemory(ScoringArgsSharedMemory):
 
 @dataclass
 class FinalScoringArgsSharedMemory(ScoringArgsSharedMemory):
-  prescoringNoteModelOutput: SharedMemoryDataframeInfo
-  prescoringRaterModelOutput: SharedMemoryDataframeInfo
+  prescoringNoteModelOutput: WorkerDataframeInfo
+  prescoringRaterModelOutput: WorkerDataframeInfo
 
 
 @dataclass
@@ -1304,6 +1316,7 @@ class FinalScoringArgs(ScoringArgs):
   prescoringRaterModelOutput: pd.DataFrame
   prescoringMetaOutput: PrescoringMetaOutput
   empiricalTotals: Optional[pd.DataFrame]
+  empiricalCurves: Optional[pd.DataFrame] = None
 
   def remove_large_args_for_multiprocessing(self):
     self.ratings = None

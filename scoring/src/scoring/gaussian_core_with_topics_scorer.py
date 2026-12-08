@@ -26,7 +26,7 @@ class GaussianCoreWithTopicsScorer(GaussianScorer):
       saveIntermediateState: if True, save intermediate state for debugging
     """
     super().__init__(
-      includedGroups=c.coverageGroups,
+      includedGroups=c.coreGroups,
       excludeTopics=False,
       includeUnassigned=True,
       captureThreshold=0.5,
