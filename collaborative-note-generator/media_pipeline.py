@@ -6,6 +6,7 @@ P3 (compare) calls. Default is 3 independent runs per URL.
 
 Public functions:
   check_media_comparison_pipeline_eligibility - Filter prompt to decide if pipeline is needed.
+  select_media_source_urls - Pick the sources to compare, each once.
   generate_media_match_analysis - Run the per-URL pipeline and return per-URL results.
 """
 
@@ -13,10 +14,14 @@ import concurrent.futures
 import re
 import threading
 import time
+from typing import Optional
 
 from .constants import (
+  GrokCallTrace,
+  GrokCallType,
   MediaComparisonVotes,
   MediaMatchVerdict,
+  PostMediaAndLinks,
   UrlMediaComparisonResult,
   format_response_for_logging,
 )
@@ -114,6 +119,11 @@ media post. Analyze the media embedded in or linked from this page:
 see, environment, colors, camera angles, objects, motion. Base analysis entirely on \
 what you see, not surrounding text.
 
+If the link has no relevant images/videos (e.g. a PDF, a text-only article, a dead or \
+paywalled page), or you could not view them, start your output with "NO MEDIA VIEWED" \
+and say why. Do not describe media from captions, alt text, or article text as if you \
+had seen it.
+
 Link to analyze: {url}
 """
 
@@ -121,6 +131,8 @@ PROMPT_ANALYZE_X_POST = """\
 Review the media in this X post and output a detailed 500-1000 char description \
 of each piece of media. What's happening, environment, colors, camera angles. \
 Base analysis entirely on the media itself, not text in replies or notes.
+If the post has no media or you could not view it, start your output with \
+"NO MEDIA VIEWED" and say why.
 
 Post: https://x.com/i/status/{tweet_id}
 
@@ -134,46 +146,60 @@ You analyzed media from an article/source:
 And media in an X Post:
 {p2_output}
 
-Answer two questions about THIS SPECIFIC source ({url}):
+SAME MEDIA: Is the X post's media the same media as in THIS SPECIFIC source ({url})? \
+Minor publishing differences (blur, crop, subtitles, logos) are OK. Answer YES, NO, or \
+UNSURE.
+   - YES: media was actually viewed on both sides and it is the same media.
+   - NO: media was actually viewed on both sides and it is clearly different \
+(substantial scene differences).
+   - UNSURE: either side has no viewed media (e.g. a PDF or text-only page, or \
+"NO MEDIA VIEWED"), or the descriptions are too vague to tell.
 
-1. SAME MEDIA: Is the X post's media the same media as in this source? Minor \
-publishing differences (blur, crop, subtitles, logos) are OK. Substantial scene \
-differences mean NOT the same.
-
-2. SAME INCIDENT: Does the media depict the same incident? Different angles or \
-different buildings/structures mean NOT the same incident.
-
-Output in <SAME_MEDIA><SHORT_ANSWER>YES or NO</SHORT_ANSWER>analysis</SAME_MEDIA>
-and <SAME_INCIDENT><SHORT_ANSWER>YES or NO</SHORT_ANSWER>analysis</SAME_INCIDENT>
+Output in <SAME_MEDIA><SHORT_ANSWER>YES, NO, or UNSURE</SHORT_ANSWER>analysis</SAME_MEDIA>
 """
 
 _NUM_CONSENSUS_RUNS = 3
 _MAX_WORKERS_PER_TWEET = 128
-_CACHE_TTL_SECS = 3600  # 1 hour
+_CACHE_TTL_SECS = 72 * 3600
 
 # In-memory cache for media description LLM results.
-# Value: (result_string, timestamp)
-_description_cache: dict[str, tuple[str, float]] = {}
+# Value: (result_string, timestamp, trace_id of the call that produced it)
+_description_cache: dict[str, tuple[str, float, Optional[str]]] = {}
+# In-memory cache for per-URL consensus verdicts, keyed by (tweet_id, url).
+# Value: (result, timestamp)
+_verdict_cache: dict[tuple[str, str], tuple[UrlMediaComparisonResult, float]] = {}
 _cache_lock = threading.Lock()
 _key_locks: dict[str, threading.Lock] = {}  # per-key locks to prevent duplicate LLM calls
 
 
-def _cached_call(llm_client, prompt: str, cache_key: str, logger=None):
-  """Call LLM with caching. Returns cached result if within TTL.
+def _response_id(llm_client) -> Optional[str]:
+  rid = getattr(llm_client, "last_response_id", None)
+  return str(rid) if rid else None
 
-  Uses per-key locking so concurrent requests for the same key wait for
-  the first caller rather than making duplicate LLM calls.
-  """
+
+def _usage(llm_client) -> Optional[dict]:
+  usage = getattr(llm_client, "last_usage", None)
+  return usage if isinstance(usage, dict) else None
+
+
+def _is_fresh(stored_at: float, fresh_after: float) -> bool:
+  return time.time() - stored_at < _CACHE_TTL_SECS and stored_at > fresh_after
+
+
+def _cached_call(llm_client, prompt: str, cache_key: str, logger=None, fresh_after: float = 0.0):
+  """Call LLM with caching. Returns (result, trace_id, from_cache, usage); on a cache hit trace_id
+  is the call that produced the cached result and usage is None. Entries stored at or
+  before ``fresh_after`` (epoch seconds) are redone."""
   # Fast path: check cache under global lock
   with _cache_lock:
     entry = _description_cache.get(cache_key)
-    if entry and time.time() - entry[1] < _CACHE_TTL_SECS:
+    if entry and _is_fresh(entry[1], fresh_after):
       age_secs = int(time.time() - entry[1])
       if logger:
         logger.info(
           f"  Media cache HIT: {cache_key} (age={age_secs}s, {len(entry[0])} chars, {len(_description_cache)} entries in cache)"
         )
-      return entry[0]
+      return entry[0], entry[2], True, None
     # Get or create a per-key lock
     if cache_key not in _key_locks:
       _key_locks[cache_key] = threading.Lock()
@@ -184,31 +210,35 @@ def _cached_call(llm_client, prompt: str, cache_key: str, logger=None):
     # Re-check cache (another thread may have populated it while we waited)
     with _cache_lock:
       entry = _description_cache.get(cache_key)
-      if entry and time.time() - entry[1] < _CACHE_TTL_SECS:
+      if entry and _is_fresh(entry[1], fresh_after):
         if logger:
           logger.info(f"  Media cache HIT (after wait): {cache_key}")
-        return entry[0]
+        return entry[0], entry[2], True, None
 
     if logger:
       logger.info(f"  Media cache MISS: {cache_key} — calling LLM")
 
     result = llm_client.call(prompt)
+    trace_id = _response_id(llm_client)
+    usage = _usage(llm_client)
 
     if not result:
       if logger:
         logger.warning(f"  Media cache SKIP: {cache_key} — LLM returned empty/None, not caching")
-      return result
+      return result, trace_id, False, usage
 
     with _cache_lock:
-      _description_cache[cache_key] = (result, time.time())
+      _description_cache[cache_key] = (result, time.time(), trace_id)
       cache_size = len(_description_cache)
       # Evict expired entries periodically
       if cache_size > 0 and cache_size % 50 == 0:
         now = time.time()
-        expired = [k for k, (_, ts) in _description_cache.items() if now - ts >= _CACHE_TTL_SECS]
+        expired = [k for k, (_, ts, _) in _description_cache.items() if now - ts >= _CACHE_TTL_SECS]
         for k in expired:
           del _description_cache[k]
           _key_locks.pop(k, None)
+        for k in [k for k, (_, ts) in _verdict_cache.items() if now - ts >= _CACHE_TTL_SECS]:
+          del _verdict_cache[k]
         # Also clean up orphaned key locks (no cache entry)
         orphaned_locks = [k for k in _key_locks if k not in _description_cache]
         for k in orphaned_locks:
@@ -223,7 +253,7 @@ def _cached_call(llm_client, prompt: str, cache_key: str, logger=None):
         f"  Media cache STORE: {cache_key} ({len(result or '')} chars, {cache_size} entries in cache)"
       )
 
-    return result
+    return result, trace_id, False, usage
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -232,9 +262,11 @@ def _cached_call(llm_client, prompt: str, cache_key: str, logger=None):
 
 
 def _parse_verdict(tag: str, response: str) -> MediaMatchVerdict:
-  """Extract a YES/NO verdict from an XML tag in the comparison response."""
+  """Extract a YES/NO/UNSURE verdict from an XML tag in the comparison response."""
   match = re.search(
-    rf"<{tag}>.*?<SHORT_ANSWER>(YES|NO)</SHORT_ANSWER>", response, re.DOTALL | re.IGNORECASE
+    rf"<{tag}>.*?<SHORT_ANSWER>\s*(YES|NO|UNSURE)\s*</SHORT_ANSWER>",
+    response,
+    re.DOTALL | re.IGNORECASE,
   )
   if match:
     return MediaMatchVerdict(match.group(1).upper())
@@ -247,15 +279,23 @@ def _count_verdicts(verdicts: list[MediaMatchVerdict]) -> MediaComparisonVotes:
     yes_votes=verdicts.count(MediaMatchVerdict.YES),
     no_votes=verdicts.count(MediaMatchVerdict.NO),
     error_votes=verdicts.count(MediaMatchVerdict.INCONCLUSIVE),
+    unsure_votes=verdicts.count(MediaMatchVerdict.UNSURE),
   )
 
 
 def _get_consensus(votes: MediaComparisonVotes) -> MediaMatchVerdict:
-  """Determine consensus from vote counts (majority wins, else INCONCLUSIVE)."""
-  if votes.yes_votes > votes.no_votes and votes.yes_votes > votes.error_votes:
+  """Determine consensus from vote counts, defaulting to UNSURE.
+
+  YES needs a majority of all runs and no NO or UNSURE vote. NO needs a majority of all
+  runs. Anything else is UNSURE, or INCONCLUSIVE when no run produced an answer.
+  """
+  total = votes.yes_votes + votes.no_votes + votes.unsure_votes + votes.error_votes
+  if votes.yes_votes * 2 > total and votes.no_votes == 0 and votes.unsure_votes == 0:
     return MediaMatchVerdict.YES
-  if votes.no_votes > votes.yes_votes and votes.no_votes > votes.error_votes:
+  if votes.no_votes * 2 > total:
     return MediaMatchVerdict.NO
+  if votes.yes_votes + votes.no_votes + votes.unsure_votes > 0:
+    return MediaMatchVerdict.UNSURE
   return MediaMatchVerdict.INCONCLUSIVE
 
 
@@ -263,12 +303,18 @@ _FILTER_MAX_RETRIES = 3
 
 
 def check_media_comparison_pipeline_eligibility(
-  logger, llm_client, tweet_id: str, note_text: str, source_urls: list[str]
-) -> tuple[bool, str]:
+  logger,
+  llm_client,
+  tweet_id: str,
+  note_text: str,
+  source_urls: list[str],
+  usages: Optional[list] = None,
+) -> tuple[bool, str, Optional[str]]:
   """Call Grok to determine whether the media comparison pipeline should run.
 
   Retries up to _FILTER_MAX_RETRIES times on parse failures or LLM errors.
   Raises RuntimeError if all retries fail (caller should handle gracefully).
+  Each completed call's token usage is appended to ``usages`` when given.
   """
   prompt = PROMPT_FILTER_SPECIFIC_MEDIA.format(
     note_text=note_text,
@@ -281,6 +327,10 @@ def check_media_comparison_pipeline_eligibility(
   for attempt in range(_FILTER_MAX_RETRIES):
     try:
       response = llm_client.call(prompt)
+      trace_id = _response_id(llm_client)
+      usage = _usage(llm_client)
+      if usages is not None and usage is not None:
+        usages.append(usage)
       logger.info(
         f"Media filter response for post {tweet_id} (attempt {attempt + 1}):\n"
         f"{format_response_for_logging(response)}"
@@ -292,7 +342,7 @@ def check_media_comparison_pipeline_eligibility(
         )
         last_error = f"Unparseable response: {(response or '')[:200]}"
         continue
-      return should_run, explanation
+      return should_run, explanation, trace_id
     except Exception as e:
       logger.warning(
         f"Media filter for post {tweet_id}: error on attempt {attempt + 1}/{_FILTER_MAX_RETRIES}: {e}"
@@ -311,13 +361,108 @@ def _is_self_post_url(url: str, tweet_id: str) -> bool:
   return ("x.com/" in url or "twitter.com/" in url) and f"/{tweet_id}" in url
 
 
+_X_STATUS_URL_RE = re.compile(
+  r"^https?://(?:[\w-]+\.)?(?:x|twitter)\.com/[^/?#]+/status(?:es)?/(\d+)", re.IGNORECASE
+)
+
+
+_PLAUSIBLE_URL_RE = re.compile(r"^https?://[^/\s.]+(?:\.[^/\s.]+)+(?:[/?#]\S*)?$", re.IGNORECASE)
+_X_STATUS_PATH_RE = re.compile(
+  r"^https?://(?:[\w-]+\.)?(?:x|twitter)\.com/[^/?#]+/status", re.IGNORECASE
+)
+
+
+def _is_placeholder_url(url: str) -> bool:
+  """A URL that cannot be real: no http(s) scheme or dotted host, an elided part
+  ("..." / "\u2026"), or an X status URL without a numeric post id."""
+  url = url.strip()
+  if not _PLAUSIBLE_URL_RE.match(url) or "..." in url or "\u2026" in url:
+    return True
+  return bool(_X_STATUS_PATH_RE.match(url)) and not _X_STATUS_URL_RE.match(url)
+
+
+def _normalize_url(url: str) -> str:
+  """Comparison key for de-duplicating source URLs: no fragment, no trailing
+  slash, case-insensitive scheme and host. X posts are keyed by post id alone,
+  since the handle in the path is case-insensitive and may be any handle."""
+  match = _X_STATUS_URL_RE.match(url.strip())
+  if match:
+    return f"x-status:{match.group(1)}"
+  url = url.strip().split("#", 1)[0]
+  scheme, sep, rest = url.partition("://")
+  if sep:
+    host, slash, path = rest.partition("/")
+    url = f"{scheme.lower()}://{host.lower()}{slash}{path}"
+  return url.rstrip("/")
+
+
+def _is_own_media_url(url: str, post: Optional[PostMediaAndLinks]) -> bool:
+  """A twimg URL for one of the post's own media items."""
+  if post is None or "twimg.com/" not in url.lower():
+    return False
+  stems = [m.rsplit("/", 1)[-1].split(".", 1)[0] for m in post.media_urls]
+  return any(key and key in url for key in post.media_ids + stems)
+
+
+def select_media_source_urls(
+  tweet_id: str,
+  source_urls: list[str],
+  lookup,
+) -> tuple[list[str], list[str]]:
+  """Pick the source URLs to run the media comparison on, each once.
+
+  ``lookup(post_id)`` returns the PostMediaAndLinks of an X post, or None when
+  unknown (the URL is then kept). Drops duplicates, placeholder URLs the model
+  wrote without knowing the real one, the post itself and the post's own twimg
+  media. A cited X post with media or a quoted post is
+  compared as is; one with no media is not compared, and its links are compared
+  in its place (de-duplicated with the other sources).
+
+  Returns (urls_to_compare, x_posts_without_media)."""
+  post = lookup(tweet_id)
+  to_compare: list[str] = []
+  without_media: list[str] = []
+  seen: set[str] = set()
+  pending = list(source_urls)
+  while pending:
+    url = pending.pop(0)
+    key = _normalize_url(url)
+    if not key or key in seen:
+      continue
+    seen.add(key)
+    if _is_placeholder_url(url) or _is_own_media_url(url, post):
+      continue
+    match = _X_STATUS_URL_RE.match(url.strip())
+    if match is None:
+      to_compare.append(url)
+      continue
+    cited_id = match.group(1)
+    if cited_id == str(tweet_id):
+      continue
+    cited = lookup(cited_id)
+    if cited is None or cited.media_ids:
+      to_compare.append(url)
+    elif cited.quoted_tweet_id and cited.quoted_tweet_id != str(tweet_id):
+      to_compare.append(url)
+    else:
+      without_media.append(url)
+      pending = list(cited.link_urls) + pending
+  return to_compare, without_media
+
+
+def _call_with_trace(llm_client, prompt: str):
+  response = llm_client.call(prompt)
+  return response, _response_id(llm_client), _usage(llm_client)
+
+
 def generate_media_match_analysis(
   logger,
   llm_client,
   tweet_id: str,
   source_urls: list[str],
   num_consensus_runs: int = _NUM_CONSENSUS_RUNS,
-) -> list[UrlMediaComparisonResult]:
+  fresh_after: float = 0.0,
+) -> tuple[list[UrlMediaComparisonResult], list[GrokCallTrace]]:
   """Run per-URL media comparison pipeline with full independent consensus.
 
   Each consensus run gets its own independent source-media-analysis, post-media-analysis,
@@ -326,10 +471,15 @@ def generate_media_match_analysis(
   Phase 1 (all in parallel): N × post-media-analysis + N × source-media-analysis per URL
   Phase 2 (all in parallel): N × comparison per URL
 
-  Returns:
-    List of UrlMediaComparisonResult, one per source URL.
+  A URL with a cached verdict for this post (all runs succeeded, within the cache
+  TTL) reuses it. Cached verdicts and descriptions stored at or before
+  ``fresh_after`` (epoch seconds, e.g. the post's newest suggestion) are redone.
+
+  Returns (results, traces) with one UrlMediaComparisonResult per source URL. Per-URL
+  traces carry the URL as their subject.
   """
   n = num_consensus_runs
+  traces: list[GrokCallTrace] = []
 
   # Skip URLs that are the post itself
   filtered = [u for u in source_urls if not _is_self_post_url(u, tweet_id)]
@@ -340,10 +490,23 @@ def generate_media_match_analysis(
     )
     source_urls = filtered
 
+  results_by_url: dict[str, UrlMediaComparisonResult] = {}
+  with _cache_lock:
+    for url in source_urls:
+      entry = _verdict_cache.get((str(tweet_id), url))
+      if entry and _is_fresh(entry[1], fresh_after):
+        results_by_url[url] = entry[0]
+  if results_by_url:
+    logger.info(
+      f"Media pipeline for post {tweet_id}: reusing cached verdicts for {len(results_by_url)} URLs"
+    )
+  requested_urls = source_urls
+  source_urls = list(dict.fromkeys(u for u in source_urls if u not in results_by_url))
+
   num_urls = len(source_urls)
   if num_urls == 0:
     logger.info(f"Media pipeline for post {tweet_id}: no source URLs to analyze after filtering")
-    return []
+    return [results_by_url[u] for u in requested_urls], traces
 
   logger.info(
     f"Media pipeline for post {tweet_id}: {n}× post-media-analysis + {n}× source-media-analysis "
@@ -362,6 +525,7 @@ def generate_media_match_analysis(
         post_media_analysis_prompt,
         f"post-media-analysis:{tweet_id}:{i}",
         logger,
+        fresh_after,
       )
       for i in range(n)
     ]
@@ -373,6 +537,7 @@ def generate_media_match_analysis(
           PROMPT_ANALYZE_SINGLE_SOURCE.format(url=url),
           f"url-media-analysis:{url}:{i}",
           logger,
+          fresh_after,
         )
         for i in range(n)
       ]
@@ -383,7 +548,14 @@ def generate_media_match_analysis(
   post_analyses = []
   for i, fut in enumerate(post_media_analysis_futures):
     try:
-      post_analyses.append(fut.result())
+      text, trace_id, from_cache, usage = fut.result()
+      post_analyses.append(text)
+      if trace_id:
+        traces.append(
+          GrokCallTrace(
+            trace_id, GrokCallType.MEDIA_POST_ANALYSIS, from_cache=from_cache, usage=usage
+          )
+        )
     except Exception as e:
       logger.error(f"[post {tweet_id}] Post-media-analysis run {i} failed: {e}")
       post_analyses.append(None)
@@ -397,7 +569,12 @@ def generate_media_match_analysis(
     outputs = []
     for i, fut in enumerate(source_media_analysis_futures_by_url[url]):
       try:
-        outputs.append(fut.result())
+        text, trace_id, from_cache, usage = fut.result()
+        outputs.append(text)
+        if trace_id:
+          traces.append(
+            GrokCallTrace(trace_id, GrokCallType.MEDIA_SOURCE_ANALYSIS, url, from_cache, usage)
+          )
       except Exception as e:
         logger.error(f"[post {tweet_id}] Source-media-analysis run {i} for {url} failed: {e}")
         outputs.append(None)
@@ -421,41 +598,35 @@ def generate_media_match_analysis(
             p2_output=post_out,
             url=url,
           )
-          media_comparison_futures[(url, i)] = executor.submit(llm_client.call, prompt)
+          media_comparison_futures[(url, i)] = executor.submit(_call_with_trace, llm_client, prompt)
 
   # Collect comparison results and compute consensus per URL
-  results: list[UrlMediaComparisonResult] = []
-
   for url in source_urls:
     media_verdicts = []
-    incident_verdicts = []
     for i in range(n):
       key = (url, i)
       if key not in media_comparison_futures:
         media_verdicts.append(MediaMatchVerdict.INCONCLUSIVE)
-        incident_verdicts.append(MediaMatchVerdict.INCONCLUSIVE)
         continue
       try:
-        response = media_comparison_futures[key].result()
+        response, trace_id, usage = media_comparison_futures[key].result()
+        if trace_id:
+          traces.append(GrokCallTrace(trace_id, GrokCallType.MEDIA_COMPARISON, url, usage=usage))
         media_verdicts.append(_parse_verdict("SAME_MEDIA", response))
-        incident_verdicts.append(_parse_verdict("SAME_INCIDENT", response))
       except Exception as e:
         logger.error(f"[post {tweet_id}] Media-comparison run {i} for {url} failed: {e}")
         media_verdicts.append(MediaMatchVerdict.INCONCLUSIVE)
-        incident_verdicts.append(MediaMatchVerdict.INCONCLUSIVE)
 
     media_votes = _count_verdicts(media_verdicts)
-    incident_votes = _count_verdicts(incident_verdicts)
     result = UrlMediaComparisonResult(
       url=url,
       same_media=_get_consensus(media_votes),
-      same_incident=_get_consensus(incident_votes),
       same_media_votes=media_votes,
-      same_incident_votes=incident_votes,
     )
-    results.append(result)
-    logger.info(
-      f"[post {tweet_id}]   {url}: same_media={result.same_media.value} same_incident={result.same_incident.value}"
-    )
+    results_by_url[url] = result
+    if media_votes.error_votes == 0:
+      with _cache_lock:
+        _verdict_cache[(str(tweet_id), url)] = (result, time.time())
+    logger.info(f"[post {tweet_id}]   {url}: same_media={result.same_media.value}")
 
-  return results
+  return [results_by_url[u] for u in requested_urls], traces

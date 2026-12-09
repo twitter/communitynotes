@@ -6,6 +6,8 @@ from .constants import (
   LiveNoteVersion,
   NoteContent,
   NoteRequestAndReplyInfo,
+  PostMediaAndLinks,
+  RejectedDraft,
   ScoringResult,
   Suggestion,
 )
@@ -76,3 +78,13 @@ class NotesDataClient(ABC):
   def get_note_request_and_reply_info(self, tweet_id: int) -> Optional[NoteRequestAndReplyInfo]:
     """Fetch note request info (counts, source links, suggestions) and relevant reply text
     for a tweet."""
+
+  def get_post_media_and_links(self, tweet_id: int) -> Optional[PostMediaAndLinks]:
+    """The post's media, expanded links and quoted post, or None when
+    unavailable. Clients without a tweet lookup return None."""
+    return None
+
+  def get_recent_rejected_drafts(self, tweet_id: int, limit: int = 10) -> list[RejectedDraft]:
+    """Quality-check rejections among the author's newest ``limit`` stored drafts
+    for the post, newest first. Returns an empty list when unavailable."""
+    return []

@@ -3,22 +3,39 @@ import datetime
 import hashlib
 import json
 import re
+import time
 from typing import Optional
 
+from . import rewriter
 from .constants import (
+  MAX_PRIOR_REJECTION_FEEDBACK,
+  MAX_RETRYABLE_REJECTION_RETRIES,
+  PRIOR_REJECTION_FEEDBACK_MAX_AGE_MS,
+  PRIOR_REJECTION_SCAN_LIMIT,
+  REWRITER_MAX_FIX_CALLS,
+  REWRITER_MODEL,
+  REWRITER_TEMPERATURE,
   ContextForGeneration,
   Evaluation,
+  GrokCallTrace,
+  GrokCallType,
   GrokRejectorResult,
   LiveNoteGenerationResult,
+  LiveNoteRewriterResult,
   LiveNoteTrackingStats,
   LiveNoteVersion,
+  MediaComparisonVotes,
+  MediaMatchVerdict,
   NotificationInfo,
+  PostMediaAndLinks,
   RatingStatus,
+  RejectedAttempt,
   RejectionDecision,
   Source,
   Suggestion,
   SuggestionEvaluation,
   UpdateDecision,
+  UrlMediaComparisonResult,
   format_prompt_for_logging,
   format_response_for_logging,
   liveNoteClassificationInaccurate,
@@ -30,7 +47,7 @@ from .constants import (
 
 
 # Canonical classification strings the model must emit; anything else cannot be
-# persisted (maps to a null classification thrift-side), so we retry generation.
+# persisted, so we retry generation.
 _VALID_CLASSIFICATIONS = frozenset(
   {
     liveNoteClassificationOpinion,
@@ -43,17 +60,126 @@ _VALID_CLASSIFICATIONS = frozenset(
 from .media_pipeline import (
   check_media_comparison_pipeline_eligibility,
   generate_media_match_analysis,
+  select_media_source_urls,
 )
 from .notes_data_client import NotesDataClient
 from .prompts import (
+  REWRITER_RULES,
   build_generation_prompt,
+  build_rewriter_prompt,
   build_update_decider_prompt,
   get_grok_rejector_prompt,
   get_live_note_candidate_rejector_prompt,
   get_live_note_generation_prompt,
+  inject_rejected_attempts,
 )
 
 from llm.grok_client import GrokClient, SimpleGrokEAPIClient
+
+
+_MEDIA_USAGE_STAGES = {
+  GrokCallType.MEDIA_POST_ANALYSIS: "media_pipeline.post_analysis",
+  GrokCallType.MEDIA_SOURCE_ANALYSIS: "media_pipeline.source_analysis",
+  GrokCallType.MEDIA_COMPARISON: "media_pipeline.comparison",
+}
+
+
+_PROMOTED_USAGE_FIELDS = frozenset({"cached_tokens", "reasoning_tokens"})
+
+
+def _add_numeric_leaves(counts: dict[str, int], fields: dict, prefix: str = "") -> None:
+  for key, value in fields.items():
+    name = key if not prefix or key in _PROMOTED_USAGE_FIELDS else f"{prefix}{key}"
+    if isinstance(value, dict):
+      _add_numeric_leaves(counts, value, f"{name}.")
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+      counts[name] = counts.get(name, 0) + int(value)
+
+
+def usage_counts(usage) -> dict[str, int]:
+  """Numeric fields of an xAI response's ``usage`` block. Nested fields keep their
+  dotted path (``server_side_tool_usage_details.web_search_calls``), except
+  ``cached_tokens`` and ``reasoning_tokens``, which are named on their own."""
+  counts: dict[str, int] = {}
+  if not isinstance(usage, dict):
+    return counts
+  _add_numeric_leaves(counts, usage)
+  if counts and "total_tokens" not in counts:
+    counts["total_tokens"] = counts.get("input_tokens", 0) + counts.get("output_tokens", 0)
+  return counts
+
+
+# USD per 1M tokens (input, cached input, output) from https://docs.x.ai/developers/models
+# (2026-11-19): (normal rate, rate once a request's prompt reaches LONG_CONTEXT_PROMPT_TOKENS).
+TOKEN_PRICES_USD_PER_MILLION = {
+  "grok-4.7": ((2.00, 0.50, 6.00), (4.00, 1.00, 12.00)),
+  "grok-4.6": ((2.00, 0.50, 6.00), (4.00, 1.00, 12.00)),
+  "grok-4.5": ((2.00, 0.30, 6.00), (4.00, 0.60, 12.00)),
+  "grok-4.3": ((1.25, 0.20, 2.50), (2.50, 0.40, 5.00)),
+}
+LONG_CONTEXT_PROMPT_TOKENS = 200_000
+USD_TICKS_PER_USD = 10**10
+
+
+def token_cost_usd_ticks(model, counts: dict[str, int]) -> Optional[int]:
+  """Estimated token cost of one call in xAI's 1e-10 USD ticks (the unit of
+  cost_in_usd_ticks, which covers only server-side tool fees). None for an
+  unpriced model. An agentic call's long-context check uses its final context
+  (context_details.input_tokens), as each internal request is billed on its own."""
+  if not isinstance(model, str):
+    return None
+  prices = TOKEN_PRICES_USD_PER_MILLION.get(model)
+  if prices is None:
+    prefixes = [m for m in TOKEN_PRICES_USD_PER_MILLION if model.startswith(f"{m}-")]
+    if not prefixes:
+      return None
+    prices = TOKEN_PRICES_USD_PER_MILLION[max(prefixes, key=len)]
+  input_tokens = counts.get("input_tokens", 0)
+  cached = min(counts.get("cached_tokens", 0), input_tokens)
+  prompt = counts.get("context_details.input_tokens", input_tokens)
+  input_price, cached_price, output_price = prices[prompt >= LONG_CONTEXT_PROMPT_TOKENS]
+  usd = (
+    (input_tokens - cached) * input_price
+    + cached * cached_price
+    + counts.get("output_tokens", 0) * output_price
+  ) / 1_000_000
+  return round(usd * USD_TICKS_PER_USD)
+
+
+def add_usage_stats(generator_stats: dict, stage: str, usage, model=None) -> None:
+  """Add one LLM call's usage to ``<stage>.usage.*`` generator stats, with its
+  estimated token cost (``token_cost_in_usd_ticks``) when ``model`` is priced."""
+  counts = usage_counts(usage)
+  if not counts:
+    return
+  token_cost = token_cost_usd_ticks(model, counts)
+  if token_cost is not None:
+    counts["token_cost_in_usd_ticks"] = token_cost
+  counts["calls"] = 1
+  for key, n in counts.items():
+    stat = f"{stage}.usage.{key}"
+    generator_stats[stat] = generator_stats.get(stat, 0) + n
+
+
+def _newest_suggestion_secs(context: ContextForGeneration) -> float:
+  """When the newest suggestion on the post was made (epoch seconds; 0 when none).
+  Cached media analyses from before it are redone."""
+  times = [
+    s.created_at_ms
+    for version in context.past_live_note_versions_with_suggestions or []
+    for s in version.suggestions or []
+  ]
+  return max(times, default=0) / 1000
+
+
+def with_media_generation_traces(traces) -> list[GrokCallTrace]:
+  """Generation traces relabeled as the media-aware generation."""
+  return [
+    GrokCallTrace(trace_id=t.trace_id, call_type=GrokCallType.GENERATION_WITH_MEDIA)
+    if t.call_type == GrokCallType.GENERATION
+    else t
+    for t in traces or []
+  ]
 
 
 def _category_is_misleading(category) -> bool:
@@ -89,6 +215,7 @@ class LiveNoteGenerator:
     media_eligibility_llm_client: GrokClient = None,
     rejector_llm_client: Optional[GrokClient] = None,
     generation_llm_client: Optional[GrokClient] = None,
+    rewriter_llm_client: Optional[GrokClient] = None,
   ):
     self.logger = logger
     if llm_client is None:
@@ -103,6 +230,10 @@ class LiveNoteGenerator:
     self.notes_data_client = notes_data_client
     self.max_retries = max_retries
     self.rejector_llm_client = rejector_llm_client
+    # Keep a rewriter_llm_client already set on the instance unless one was passed in.
+    if rewriter_llm_client is not None or not hasattr(self, "rewriter_llm_client"):
+      self.rewriter_llm_client = rewriter_llm_client
+    self._last_generation_response: Optional[str] = None
     self._set_version_info_for_model_and_prompt()
 
   def _set_version_info_for_model_and_prompt(self):
@@ -114,7 +245,55 @@ class LiveNoteGenerator:
       ),
     )
     version_info_str = f"{self.generation_llm_client.get_model_info()}/{prompt_base}"
+    client = getattr(self, "rewriter_llm_client", None)
+    if client is not None:
+      version_info_str += f"/rewriter:{client.get_model_info()}/{REWRITER_RULES}"
     self.version_info = hashlib.sha256(version_info_str.encode("utf-8")).hexdigest()
+
+  @staticmethod
+  def _response_id_from_client(client) -> Optional[str]:
+    return getattr(client, "last_response_id", None)
+
+  @staticmethod
+  def _usage_from_client(client) -> Optional[dict]:
+    usage = getattr(client, "last_usage", None)
+    return usage if isinstance(usage, dict) else None
+
+  @staticmethod
+  def _usage_from_full_resp(full_resp) -> Optional[dict]:
+    usage = full_resp.get("usage") if isinstance(full_resp, dict) else None
+    return usage if isinstance(usage, dict) else None
+
+  def _record_usage(
+    self, tracking_stats: Optional[LiveNoteTrackingStats], stage: str, usage, client=None
+  ) -> None:
+    model = getattr(client, "model", None)
+    if isinstance(usage, dict):
+      self.logger.info(f"LLM usage for {stage} ({model}): {json.dumps(usage, sort_keys=True)}")
+    if tracking_stats is not None:
+      add_usage_stats(tracking_stats.generator_stats, stage, usage, model)
+
+  @staticmethod
+  def _response_id_from_full_resp(full_resp) -> Optional[str]:
+    if isinstance(full_resp, dict):
+      rid = full_resp.get("id")
+      return str(rid) if rid else None
+    return None
+
+  @staticmethod
+  def _append_grok_trace(
+    version: Optional[LiveNoteVersion],
+    call_type: GrokCallType,
+    trace_id: Optional[str],
+    subject: Optional[str] = None,
+  ) -> None:
+    if version is None or not trace_id:
+      return
+    if version.grok_call_traces is None:
+      version.grok_call_traces = []
+    version.grok_call_traces.append(
+      GrokCallTrace(trace_id=str(trace_id), call_type=call_type, subject=subject)
+    )
 
   def hydrate_context_for_tweet(
     self,
@@ -154,9 +333,20 @@ class LiveNoteGenerator:
     self,
     context: ContextForGeneration,
     tracking_stats: Optional[LiveNoteTrackingStats] = None,
+    stat_prefix: str = "generate_candidate",
   ) -> Optional[LiveNoteVersion]:
     self._increment_stat(tracking_stats, "generate_candidate.attempts")
-    grok_live_note_result = self.sample_live_note(context=context, tracking_stats=tracking_stats)
+    reused = self._media_results_by_tweet.get(str(context.tweet_id))
+    if reused is not None:
+      if not context.media_comparison_results:
+        self._increment_stat(tracking_stats, "media_pipeline.reused")
+        context = self.media_context(context, reused)
+      stat_prefix = "generate_candidate_with_media_context"
+    grok_live_note_result = self.sample_live_note(context, tracking_stats, stat_prefix)
+    if grok_live_note_result is not None and reused is not None:
+      grok_live_note_result.grok_call_traces = with_media_generation_traces(
+        grok_live_note_result.grok_call_traces
+      )
 
     if grok_live_note_result is None:
       self._increment_stat(tracking_stats, "generate_candidate.failures")
@@ -171,6 +361,102 @@ class LiveNoteGenerator:
 
     self._increment_stat(tracking_stats, "generate_candidate.successes")
     return grok_live_note_result
+
+  def _rewrite_for_readers(self, context, result, response, tracking_stats, stat_prefix):
+    prefix = f"{stat_prefix}.rewriter"
+    research_note, research_details = result.short_live_note, result.long_live_note
+    self._increment_stat(tracking_stats, f"{prefix}.attempts")
+    tweet_id = context.tweet_id
+    try:
+      findings = rewriter.findings_from_research(
+        response,
+        result,
+        post_text=self._post_text(tweet_id),
+        rejected_attempts=self._rejected_attempts_by_tweet.get(str(tweet_id)),
+      )
+      self._last_rewrite_prompt = build_rewriter_prompt(findings)
+      outcome = rewriter.rewrite(
+        self.rewriter_llm_client,
+        findings,
+        self.notes_data_client.check_note_character_limit,
+        max_fix_calls=REWRITER_MAX_FIX_CALLS,
+        temperature=REWRITER_TEMPERATURE,
+      )
+    except Exception as error:
+      self._increment_stat(tracking_stats, f"{prefix}.errors")
+      self.logger.error(f"Rewriter failed for {tweet_id}: {error}", exc_info=True)
+      result.rewriter_result = LiveNoteRewriterResult(
+        model=self._rewriter_model(),
+        used_rewrite=False,
+        research_note=research_note,
+        research_details=research_details,
+        fallback_reason=f"{type(error).__name__}: {str(error)[:300]}",
+      )
+      return
+    self._last_rewrite_response = outcome.last_text
+    self._last_rewrite_response_id = (outcome.response_ids or [None])[-1]
+    for call in outcome.call_log:
+      self._append_grok_trace(result, GrokCallType.REWRITER, call.response_id, subject=call.subject)
+      self._record_usage(tracking_stats, prefix, call.usage, self.rewriter_llm_client)
+    self._increment_stat(tracking_stats, f"{prefix}.llm_calls", outcome.calls)
+    self._increment_stat(tracking_stats, f"{prefix}.ms", outcome.total_ms)
+    slowest = max((c.ms for c in outcome.call_log), default=0)
+    if tracking_stats is not None:
+      stats = tracking_stats.generator_stats
+      stats[f"{prefix}.slowest_call_ms"] = max(stats.get(f"{prefix}.slowest_call_ms", 0), slowest)
+    if outcome.calls > 1:
+      self._increment_stat(tracking_stats, f"{prefix}.fix_calls", outcome.calls - 1)
+    if outcome.error is not None:
+      self._increment_stat(tracking_stats, f"{prefix}.errors")
+    if outcome.timed_out:
+      self._increment_stat(tracking_stats, f"{prefix}.timeouts")
+    seconds = outcome.total_ms / 1000
+    calls = ", ".join(f"{c.subject} {c.ms / 1000:.0f}s {c.response_id}" for c in outcome.call_log)
+    if outcome.note is None:
+      kept = outcome.error or "; ".join(outcome.problems[-1] if outcome.problems else [])
+      self._increment_stat(tracking_stats, f"{prefix}.kept_research_text")
+      self.logger.warning(
+        f"Rewriter for {tweet_id} kept the research text after {outcome.calls} call(s) "
+        f"in {seconds:.0f}s ({calls}): {kept}"
+      )
+      result.rewriter_result = LiveNoteRewriterResult(
+        model=self._rewriter_model(),
+        used_rewrite=False,
+        research_note=research_note,
+        research_details=research_details,
+        fallback_reason=kept[:1000],
+      )
+      return
+    self.logger.info(
+      f"Rewriter for {tweet_id} rewrote the note in {outcome.calls} call(s), {seconds:.0f}s "
+      f"({calls}; intended answer {outcome.intended_answer!r}).\n"
+      f"Research note:\n{research_note}\nResearch details:\n{research_details}\n"
+      f"Rewritten note:\n{outcome.note}\nRewritten details:\n{outcome.details}"
+    )
+    result.short_live_note, result.long_live_note = outcome.note, outcome.details
+    result.rewriter_result = LiveNoteRewriterResult(
+      model=self._rewriter_model(),
+      used_rewrite=True,
+      research_note=research_note,
+      research_details=research_details,
+      misleadingness_classification=outcome.intended_answer,
+    )
+    self._increment_stat(tracking_stats, f"{prefix}.applied")
+
+  def _rewriter_model(self) -> Optional[str]:
+    model = getattr(self.rewriter_llm_client, "model", None)
+    return model if isinstance(model, str) else REWRITER_MODEL
+
+  def _post_text(self, tweet_id) -> Optional[str]:
+    getter = getattr(self.notes_data_client, "get_tweet_language_detection", None)
+    if getter is None:
+      return None
+    try:
+      detection = getter(int(tweet_id))
+    except Exception as error:
+      self.logger.warning(f"Post text lookup failed for {tweet_id} (non-fatal): {error}")
+      return None
+    return getattr(detection, "text", None)
 
   def check_if_post_has_few_enough_previous_crnh_live_note_versions(
     self,
@@ -234,7 +520,7 @@ class LiveNoteGenerator:
 
     tracking_stats = self.initialize_tracking_stats()
 
-    # Hydration touches external stores (Strato/MH) and previously could raise an
+    # Hydration touches external data stores and previously could raise an
     # uncaught exception that escaped the generation future entirely -- leaving the
     # completion callback with no tracking_stats ("no generator stats"). Catch it
     # and return a proper failure result so the failure is recorded with stats.
@@ -269,6 +555,121 @@ class LiveNoteGenerator:
         ),
       )
 
+    # One attempt when a subclass already wraps retries around this method.
+    if (
+      type(self)._generate_with_rejection_retries
+      is not LiveNoteGenerator._generate_with_rejection_retries
+    ):
+      return self._finish_one_generation(
+        context,
+        tracking_stats,
+        enable_media_pipeline=enable_media_pipeline,
+        num_rejector_samples=num_rejector_samples,
+      )
+    return self._generate_with_rejection_retries(
+      tweet_id,
+      context,
+      tracking_stats,
+      enable_media_pipeline=enable_media_pipeline,
+      num_rejector_samples=num_rejector_samples,
+    )
+
+  def _finish_one_generation(
+    self,
+    context,
+    tracking_stats,
+    enable_media_pipeline: bool,
+    num_rejector_samples: int,
+  ) -> LiveNoteGenerationResult:
+    version = self._produce_candidate_version(
+      context,
+      tracking_stats,
+      enable_media_pipeline=enable_media_pipeline,
+      num_rejector_samples=num_rejector_samples,
+    )
+    if version is None:
+      return LiveNoteGenerationResult(
+        live_note_version=None,
+        tracking_stats=self.end_tracking_stats(
+          tracking_stats,
+          tracking_stats.generator_failure or "Error generating candidate live note.",
+        ),
+      )
+    return LiveNoteGenerationResult(
+      live_note_version=version,
+      tracking_stats=self.end_tracking_stats(tracking_stats),
+    )
+
+  def _generate_with_rejection_retries(
+    self,
+    tweet_id,
+    context,
+    tracking_stats,
+    enable_media_pipeline: bool,
+    num_rejector_samples: int,
+  ) -> LiveNoteGenerationResult:
+    key = str(tweet_id)
+    prior = self._prior_rejected_attempts(tweet_id)
+    rejected = self._rejected_attempts_by_tweet.setdefault(key, [])
+    self._media_results_by_tweet[key] = None
+    rejected.extend(prior)
+    rejected_versions: list[LiveNoteVersion] = []
+    if prior:
+      self._increment_stat(tracking_stats, "decide_reject.prior_feedback", len(prior))
+    try:
+      for attempt in range(MAX_RETRYABLE_REJECTION_RETRIES + 1):
+        if attempt > 0:
+          context.live_note_version_id = self.notes_data_client.get_new_snowflake_id()
+        version = self._produce_candidate_version(
+          context,
+          tracking_stats,
+          enable_media_pipeline=enable_media_pipeline,
+          num_rejector_samples=num_rejector_samples,
+        )
+        if version is None:
+          return LiveNoteGenerationResult(
+            live_note_version=None,
+            tracking_stats=self.end_tracking_stats(
+              tracking_stats,
+              tracking_stats.generator_failure or "Error generating candidate live note.",
+            ),
+            rejected_attempt_versions=rejected_versions,
+          )
+        decision = version.rejection_decision
+        retryable = bool(decision and decision.should_reject and decision.retryable)
+        if not retryable or attempt == MAX_RETRYABLE_REJECTION_RETRIES:
+          return LiveNoteGenerationResult(
+            live_note_version=version,
+            tracking_stats=self.end_tracking_stats(tracking_stats),
+            rejected_attempt_versions=rejected_versions,
+          )
+        self._increment_stat(tracking_stats, "decide_reject.retry")
+        if version.update_decision is not None:
+          version.update_decision.update_explanation = (
+            f"{version.update_decision.update_explanation} Regenerated in the same run "
+            f"(attempt {attempt + 1})."
+          ).strip()
+        rejected_versions.append(version)
+        rejected.append(
+          RejectedAttempt(
+            note=version.short_live_note or "", reason=decision.rejection_reason or ""
+          )
+        )
+        self.logger.info(
+          f"Candidate for {tweet_id} rejected (retryable): {decision.rejection_reason!r}; "
+          f"regenerating with feedback (retry {attempt + 1} of {MAX_RETRYABLE_REJECTION_RETRIES})"
+        )
+    finally:
+      self._rejected_attempts_by_tweet.pop(key, None)
+      self._media_results_by_tweet.pop(key, None)
+
+  def _produce_candidate_version(
+    self,
+    context,
+    tracking_stats,
+    enable_media_pipeline: bool,
+    num_rejector_samples: int,
+  ) -> Optional[LiveNoteVersion]:
     new_live_note_version = self.generate_candidate_live_note(
       context=context, tracking_stats=tracking_stats
     )
@@ -276,12 +677,7 @@ class LiveNoteGenerator:
       self.logger.info(
         f"Error generating candidate live note for post {context.tweet_id}. Skipping generation."
       )
-      return LiveNoteGenerationResult(
-        live_note_version=None,
-        tracking_stats=self.end_tracking_stats(
-          tracking_stats, "Error generating candidate live note."
-        ),
-      )
+      return None
 
     if enable_media_pipeline:
       new_live_note_version = self.media_comparison_pipeline(
@@ -290,9 +686,12 @@ class LiveNoteGenerator:
         tracking_stats=tracking_stats,
       )
 
+    if not self._rewrite_candidate(context, new_live_note_version, tracking_stats):
+      self.logger.warning(f"Rewriter failed for post {context.tweet_id}. Skipping candidate.")
+      return None
+
     new_live_note_version.num_rejector_samples = num_rejector_samples
 
-    # Run grok rejector evaluation and quality rejection in parallel
     run_grok_rejector = (
       new_live_note_version.num_rejector_samples > 0 and self.rejector_llm_client is not None
     )
@@ -333,10 +732,61 @@ class LiveNoteGenerator:
       new_live_note_version.notifications = NotificationInfo(
         users_who_added_suggestions=[], users_whose_suggestions_were_accepted=[]
       )
-    return LiveNoteGenerationResult(
-      live_note_version=new_live_note_version,
-      tracking_stats=self.end_tracking_stats(tracking_stats),
+    return new_live_note_version
+
+  def _rewrite_candidate(self, context, version, tracking_stats) -> bool:
+    if self.rewriter_llm_client is None or version.rewriter_result is not None:
+      return True
+    response = (
+      getattr(version, "_research_response", None)
+      or getattr(self, "_last_generator_response", None)
+      or self._last_generation_response
+      or ""
     )
+    rewrote = self._rewrite_for_readers(
+      context,
+      version,
+      response,
+      tracking_stats,
+      getattr(version, "_research_stat_prefix", None) or "generate_candidate",
+    )
+    return True if rewrote is None else bool(rewrote)
+
+  def _prior_rejected_attempts(self, tweet_id) -> list[RejectedAttempt]:
+    try:
+      drafts = self.notes_data_client.get_recent_rejected_drafts(
+        int(tweet_id), PRIOR_REJECTION_SCAN_LIMIT
+      )
+      if not isinstance(drafts, list) or not drafts:
+        return []
+      cutoff_ms = int(time.time() * 1000) - PRIOR_REJECTION_FEEDBACK_MAX_AGE_MS
+      accepted = self.notes_data_client.get_previous_live_note_versions(int(tweet_id)) or []
+      accepted_ms = [v.created_at_ms for v in accepted if v.created_at_ms is not None]
+      if accepted_ms:
+        cutoff_ms = max(cutoff_ms, max(accepted_ms))
+    except Exception as error:
+      self.logger.warning(f"Prior rejection lookup failed for {tweet_id} (non-fatal): {error}")
+      return []
+    recent = [d for d in drafts if d.retryable and d.created_at_ms > cutoff_ms]
+    recent.sort(key=lambda d: d.created_at_ms)
+    return [
+      RejectedAttempt(note=d.note or "", reason=d.rejection_reason or "")
+      for d in recent[-MAX_PRIOR_REJECTION_FEEDBACK:]
+    ]
+
+  @property
+  def _rejected_attempts_by_tweet(self) -> dict[str, list[RejectedAttempt]]:
+    attempts = getattr(self, "_rejected_attempts", None)
+    if attempts is None:
+      attempts = self._rejected_attempts = {}
+    return attempts
+
+  @property
+  def _media_results_by_tweet(self) -> dict[str, Optional[list]]:
+    results = getattr(self, "_media_results", None)
+    if results is None:
+      results = self._media_results = {}
+    return results
 
   def get_newly_added_suggestions(
     self,
@@ -396,7 +846,6 @@ class LiveNoteGenerator:
     new_live_note_result: LiveNoteVersion,
     tracking_stats: LiveNoteTrackingStats,
   ) -> NotificationInfo:
-    # TODO: update logic to fix any edge cases involving non-published versions once new devStore is live.
     self._increment_stat(tracking_stats, "determine_notifications.attempts")
 
     if new_live_note_result.suggestions is None:
@@ -541,7 +990,7 @@ class LiveNoteGenerator:
       return RejectionDecision(
         should_reject=True,
         rejection_reason="Error getting rejection decision",
-        retryable=True,
+        retryable=False,
       )
     if rejection_decision.should_reject:
       self._increment_stat(local_tracking_stats, "decide_reject.rejected")
@@ -565,6 +1014,11 @@ class LiveNoteGenerator:
         prompt = get_live_note_candidate_rejector_prompt(new_live_note_result)
         self.logger.info(f"Getting Grok rejection decision for post {context.tweet_id}")
         grok_response = self.llm_client.call(prompt)
+        self._append_grok_trace(
+          new_live_note_result,
+          GrokCallType.CANDIDATE_REJECTOR,
+          self._response_id_from_client(self.llm_client),
+        )
         result = parse_answer_from_grok_reject_response(grok_response)
         self._increment_stat(tracking_stats, "decide_reject.llm_call.successes")
         return result
@@ -588,17 +1042,19 @@ class LiveNoteGenerator:
     tweet_id: str,
     proposed_note: str,
     tracking_stats: Optional[LiveNoteTrackingStats],
-  ) -> GrokRejectorResult:
+  ) -> tuple[GrokRejectorResult, Optional[str]]:
     """Query the grok rejector model once and parse the score.
 
     Uses a single attempt (no retries beyond the LLM client's own retry).
-    Returns a result with error set on failure — never raises.
+    Returns (result, trace_id). result has error set on failure — never raises.
     """
     self._increment_stat(tracking_stats, "grok_rejector.llm_call.attempts")
     result = GrokRejectorResult()
+    trace_id = None
     try:
       prompt = get_grok_rejector_prompt(tweet_id, proposed_note)
       response = self.rejector_llm_client.call(prompt, temperature=1.0)
+      trace_id = self._response_id_from_client(self.rejector_llm_client)
       if response is None:
         raise ValueError("Grok rejector returned None")
       parsed = json.loads(response, strict=False)
@@ -611,7 +1067,7 @@ class LiveNoteGenerator:
       )
       result.error = f"{type(e).__name__}: {e}"
       self._increment_stat(tracking_stats, "grok_rejector.llm_call.failures")
-    return result
+    return result, trace_id
 
   def query_grok_rejector(
     self,
@@ -644,13 +1100,18 @@ class LiveNoteGenerator:
           )
           for _ in range(num_samples)
         ]
-        sample_results = [f.result() for f in futures]
+        paired = [f.result() for f in futures]
     except Exception as e:
       self.logger.warning(
         f"Grok rejector executor failed for post {context.tweet_id} (non-fatal): {e}"
       )
       self._increment_stat(tracking_stats, "grok_rejector.executor_failures")
       return Evaluation()
+
+    sample_results = []
+    for result, trace_id in paired:
+      sample_results.append(result)
+      self._append_grok_trace(new_live_note_result, GrokCallType.GROK_REJECTOR, trace_id)
 
     # Mean score from whatever succeeded — drop Nones
     scores = [r.score for r in sample_results if r.score is not None]
@@ -687,6 +1148,11 @@ class LiveNoteGenerator:
           f"Getting Grok update decision for post {context.tweet_id}. Prompt:\n{format_prompt_for_logging(prompt)}"
         )
         grok_response = self.llm_client.call(prompt)
+        self._append_grok_trace(
+          new_live_note_result,
+          GrokCallType.UPDATE_DECIDER,
+          self._response_id_from_client(self.llm_client),
+        )
         self.logger.info(
           f"Grok response for update decision for post {context.tweet_id}:\n{format_response_for_logging(grok_response)}"
         )
@@ -716,6 +1182,8 @@ class LiveNoteGenerator:
     include_citation_urls: bool = False,
   ) -> LiveNoteVersion:
     """Run the media comparison pipeline and regenerate with comparison context."""
+    if self._media_results_by_tweet.get(str(context.tweet_id)) is not None:
+      return new_live_note_version
     source_urls = []
     for s in new_live_note_version.parsed_sources or []:
       if not s.url:
@@ -728,18 +1196,28 @@ class LiveNoteGenerator:
 
     # Step 1: Check if media comparison pipeline is needed
     self._increment_stat(tracking_stats, "media_pipeline.filter.attempts")
+    filter_usages = []
     try:
-      should_run, explanation = check_media_comparison_pipeline_eligibility(
+      should_run, explanation, eligibility_trace_id = check_media_comparison_pipeline_eligibility(
         self.logger,
         self.media_eligibility_llm_client,
         context.tweet_id,
         new_live_note_version.short_live_note,
         source_urls,
+        usages=filter_usages,
+      )
+      self._append_grok_trace(
+        new_live_note_version, GrokCallType.MEDIA_ELIGIBILITY, eligibility_trace_id
       )
     except RuntimeError as e:
       self.logger.error(f"Media filter failed for post {context.tweet_id}, skipping pipeline: {e}")
       self._increment_stat(tracking_stats, "media_pipeline.filter.failures")
       return new_live_note_version
+    finally:
+      for usage in filter_usages:
+        self._record_usage(
+          tracking_stats, "media_pipeline.filter", usage, self.media_eligibility_llm_client
+        )
     self._increment_stat(tracking_stats, "media_pipeline.filter.successes")
     self.logger.info(
       f"Media filter for post {context.tweet_id}: should_run={should_run}, "
@@ -749,33 +1227,90 @@ class LiveNoteGenerator:
       return new_live_note_version
     self._increment_stat(tracking_stats, "media_pipeline.filter.triggered")
 
-    # Step 2: Run media comparison (all URLs analyzed together)
-    self._increment_stat(tracking_stats, "media_pipeline.comparison.attempts")
-    per_url_results = generate_media_match_analysis(
-      self.logger,
-      self.llm_client,
-      context.tweet_id,
-      source_urls,
+    # Step 2: Pick the sources to compare, each once
+    source_urls, x_posts_without_media = select_media_source_urls(
+      context.tweet_id, source_urls, self._post_media_and_links
     )
-    self._increment_stat(tracking_stats, "media_pipeline.comparison.successes")
+    self._increment_stat(tracking_stats, "media_pipeline.sources.compared", len(source_urls))
+    self._increment_stat(
+      tracking_stats, "media_pipeline.sources.x_posts_without_media", len(x_posts_without_media)
+    )
+    if not source_urls and not x_posts_without_media:
+      return new_live_note_version
+
+    # Step 3: Run media comparison (all URLs analyzed together)
+    per_url_results: list[UrlMediaComparisonResult] = []
+    if source_urls:
+      self._increment_stat(tracking_stats, "media_pipeline.comparison.attempts")
+      per_url_results, media_traces = generate_media_match_analysis(
+        self.logger,
+        self.llm_client,
+        context.tweet_id,
+        source_urls,
+        fresh_after=_newest_suggestion_secs(context),
+      )
+      for t in media_traces:
+        self._append_grok_trace(new_live_note_version, t.call_type, t.trace_id, t.subject)
+        if t.call_type in _MEDIA_USAGE_STAGES:
+          self._record_usage(
+            tracking_stats, _MEDIA_USAGE_STAGES[t.call_type], t.usage, self.llm_client
+          )
+      self._increment_stat(tracking_stats, "media_pipeline.comparison.successes")
+    # A cited X post with no media of its own cannot confirm this post's media.
+    per_url_results += [
+      UrlMediaComparisonResult(
+        url=url, same_media=MediaMatchVerdict.UNSURE, same_media_votes=MediaComparisonVotes()
+      )
+      for url in x_posts_without_media
+    ]
     per_url_summary = ", ".join(f"{r.url}: {r.same_media.value}" for r in per_url_results)
     self.logger.info(
       f"Media comparison result for post {context.tweet_id}: "
       f"{len(per_url_results)} URLs analyzed [{per_url_summary}]"
     )
 
-    # Step 3: Regenerate with media comparison context
-    self._increment_stat(tracking_stats, "media_pipeline.regeneration.attempts")
-    context_with_media = ContextForGeneration(
+    # Step 4: Regenerate with media comparison context
+    return self.regenerate_with_media_context(
+      context, new_live_note_version, per_url_results, tracking_stats
+    )
+
+  def _post_media_and_links(self, tweet_id):
+    try:
+      found = self.notes_data_client.get_post_media_and_links(int(tweet_id))
+    except Exception as e:
+      self.logger.warning(f"Media/link lookup failed for post {tweet_id} (non-fatal): {e}")
+      return None
+    return found if isinstance(found, PostMediaAndLinks) else None
+
+  def media_context(
+    self, context: ContextForGeneration, per_url_results: list[UrlMediaComparisonResult]
+  ) -> ContextForGeneration:
+    return ContextForGeneration(
       tweet_id=context.tweet_id,
       note_contents=context.note_contents,
       past_live_note_versions_with_suggestions=context.past_live_note_versions_with_suggestions,
       live_note_version_id=context.live_note_version_id,
       media_comparison_results=per_url_results,
+      note_request_and_reply_info=context.note_request_and_reply_info,
     )
 
+  def regenerate_with_media_context(
+    self,
+    context: ContextForGeneration,
+    new_live_note_version: LiveNoteVersion,
+    per_url_results: list[UrlMediaComparisonResult],
+    tracking_stats: LiveNoteTrackingStats = None,
+  ) -> LiveNoteVersion:
+    """Generate again with the media comparison results in the prompt; keeps
+    new_live_note_version when that fails."""
+    key = str(context.tweet_id)
+    if key in self._media_results_by_tweet:
+      self._media_results_by_tweet[key] = per_url_results
+    self._increment_stat(tracking_stats, "media_pipeline.regeneration.attempts")
     regenerated = self.sample_live_note(
-      context_with_media, tracking_stats, "generate_candidate_with_media_context"
+      self.media_context(context, per_url_results),
+      tracking_stats,
+      "generate_candidate_with_media_context",
     )
     if regenerated is None:
       self._increment_stat(tracking_stats, "media_pipeline.regeneration.failures")
@@ -785,6 +1320,10 @@ class LiveNoteGenerator:
     regenerated.version_id = new_live_note_version.version_id
     regenerated.created_at_ms = new_live_note_version.created_at_ms
     regenerated.suggestions = new_live_note_version.suggestions
+    prior_traces = list(new_live_note_version.grok_call_traces or [])
+    regenerated.grok_call_traces = prior_traces + with_media_generation_traces(
+      regenerated.grok_call_traces
+    )
     return regenerated
 
   def sample_live_note(
@@ -797,12 +1336,18 @@ class LiveNoteGenerator:
     while retries < self.max_retries:
       try:
         self._increment_stat(tracking_stats, f"{stat_prefix}.llm_call.attempts")
-        prompt = build_generation_prompt(context)
+        prompt = inject_rejected_attempts(
+          build_generation_prompt(context),
+          self._rejected_attempts_by_tweet.get(str(context.tweet_id)),
+        )
         self.logger.info(
           f"Getting Grok draft live note generation for post {context.tweet_id}. Prompt:\n{format_prompt_for_logging(prompt)}"
         )
         full_resp = self.generation_llm_client.call(prompt, full_response=True)
         grok_response, citation_urls = _extract_text_and_citations(full_resp)
+        gen_trace_id = self._response_id_from_full_resp(full_resp) or self._response_id_from_client(
+          self.generation_llm_client
+        )
         self.logger.info(
           f"Grok response for live note generation for post {context.tweet_id}:\n{format_response_for_logging(grok_response)}"
         )
@@ -816,7 +1361,7 @@ class LiveNoteGenerator:
           continue
 
         # The classification must be one of the canonical values, otherwise it
-        # cannot be persisted (it maps to a null classification thrift-side).
+        # cannot be persisted.
         # Strip whitespace; if it still isn't valid, retry the generation rather
         # than publishing a note with an unrecognized/non-persistable classification.
         normalized_classification = (result.live_note_classification or "").strip()
@@ -851,7 +1396,10 @@ class LiveNoteGenerator:
           retries += 1
           continue
 
+        self._append_grok_trace(result, GrokCallType.GENERATION, gen_trace_id)
         self._increment_stat(tracking_stats, f"{stat_prefix}.llm_call.successes")
+        self._last_generation_response = grok_response
+        result._research_response = grok_response
         return result
       except Exception as e:
         self._increment_stat(tracking_stats, f"{stat_prefix}.llm_call.failures")
@@ -903,6 +1451,9 @@ def parse_json_generation_response(response, logger):
         raise ValueError("Failed to parse JSON from generation response")
     else:
       raise ValueError("No JSON object found in generation response")
+
+  if not isinstance(data, dict):
+    raise ValueError(f"JSON response is {type(data).__name__}, expected object")
 
   classification = data.get("classification", "")
   category = data.get("category", "")
@@ -1024,6 +1575,7 @@ def parse_answer_from_grok_reject_response(response: str) -> RejectionDecision:
   return RejectionDecision(
     should_reject=should_reject_str == "YES",
     rejection_reason=data.get("reject_reason", ""),
+    retryable=retryable_str == "YES",
   )
 
 
@@ -1031,16 +1583,44 @@ def _extract_text_and_citations(full_resp) -> tuple[str, list[str]]:
   """Extract response text and citation URLs from a full Grok API response.
 
   Handles both dict (full_response=True) and str (legacy) return types.
-  Citations are in output[-1]["content"][0]["annotations"] as
+  Finds the last assistant message item rather than assuming output[-1] is a
+  message (streaming responses can include trailing reasoning items).
+  Citations are in the message's output_text content block annotations as
   {"type": "url_citation", "url": "..."} objects.
   """
   if isinstance(full_resp, str):
     return full_resp, []
-  try:
-    content_block = full_resp["output"][-1]["content"][0]
-    text = content_block["text"]
-  except (KeyError, IndexError, TypeError):
+  if not isinstance(full_resp, dict):
     return str(full_resp), []
+
+  output = full_resp.get("output") or []
+  content_block = None
+  for item in reversed(output):
+    if not isinstance(item, dict):
+      continue
+    if item.get("type") not in (None, "message"):
+      continue
+    if item.get("role") not in (None, "assistant"):
+      continue
+    content = item.get("content")
+    if not isinstance(content, list):
+      continue
+    for part in content:
+      if not isinstance(part, dict):
+        continue
+      if part.get("type") in ("output_text", "text") or (
+        part.get("type") is None and "text" in part
+      ):
+        if isinstance(part.get("text"), str):
+          content_block = part
+          break
+    if content_block is not None:
+      break
+
+  if content_block is None:
+    return str(full_resp), []
+  text = content_block["text"]
+
   annotations = content_block.get("annotations", []) or []
   citation_urls = [
     a["url"] for a in annotations if a.get("type") == "url_citation" and a.get("url")
