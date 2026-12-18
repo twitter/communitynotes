@@ -926,6 +926,7 @@ class GaussianScorer(Scorer):
     ratingPerNoteLossRatio: Optional[float] = None,
     empiricalTotals: Optional[pd.DataFrame] = None,
     empiricalCurves: Optional[pd.DataFrame] = None,
+    interceptOnly: bool = False,
   ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Run the "final" matrix factorization scoring algorithm.
     Accepts prescoring's output as its input, as well as the new ratings and note status history.
@@ -1070,6 +1071,8 @@ class GaussianScorer(Scorer):
       noteStatusHistory=noteStatusHistory,
       empiricalCurves=empiricalCurves,
     )
+    if interceptOnly:
+      return noteParams[[c.noteIdKey, c.internalNoteInterceptKey]], pd.DataFrame()
     if self._useMfNoteParams:
       with self.time_block("Get Note Factor from MF"):
         mfNoteParams, _, _ = MatrixFactorization(seed=self._seed).run_mf(
@@ -1303,6 +1306,7 @@ class GaussianScorer(Scorer):
       prescoringMetaScorerOutput=prescoringMetaScorerOutput,
       empiricalTotals=empiricalTotals,
       empiricalCurves=empiricalCurves,
+      interceptOnly=True,
     )
     logger.info(
       f"noteScoresNoHighVol Summary {self.get_name()}: length ({len(noteScoresNoHighVol)}), cols ({', '.join(noteScoresNoHighVol.columns)})"
@@ -1347,6 +1351,7 @@ class GaussianScorer(Scorer):
       prescoringMetaScorerOutput=prescoringMetaScorerOutput,
       empiricalTotals=empiricalTotals,
       empiricalCurves=empiricalCurves,
+      interceptOnly=True,
     )
     logger.info(
       f"noteScoresNoCorrelated Summary {self.get_name()}: length ({len(noteScoresNoCorrelated)}), cols ({', '.join(noteScoresNoCorrelated.columns)})"
@@ -1365,9 +1370,10 @@ class GaussianScorer(Scorer):
       noteScoresNoCorrelated[c.noteIdKey] = []
       noteScoresNoCorrelated[c.internalNoteInterceptNoCorrelatedKey] = []
 
-    # Separate population sampled ratings
+    # Separate population sampled ratings (only when this scorer retains the output column).
     if (
-      c.ratingSourceBucketedKey in ratings.columns
+      c.internalNoteInterceptPopulationSampledKey in self._get_note_col_mapping()
+      and c.ratingSourceBucketedKey in ratings.columns
       and (ratings[c.ratingSourceBucketedKey] == c.ratingSourcePopulationSampledValueTsv).sum() > 0
     ):
       populationSampledRatings = ratings[
@@ -1386,6 +1392,7 @@ class GaussianScorer(Scorer):
         ratingPerNoteLossRatio=self._populationSampledRatingPerNoteLossRatio,
         empiricalTotals=empiricalTotals,
         empiricalCurves=empiricalCurves,
+        interceptOnly=True,
       )
       logger.info(
         f"noteScoresPopulationSampled Summary {self.get_name()}: length ({len(noteScoresPopulationSampled)}), cols ({', '.join(noteScoresPopulationSampled.columns)})"
