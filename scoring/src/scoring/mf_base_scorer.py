@@ -1095,6 +1095,7 @@ class MFBaseScorer(Scorer):
     noteScoresNoCorrelated: Optional[pd.DataFrame] = None,
     noteScoresPopulationSampled: Optional[pd.DataFrame] = None,
     ratingPerNoteLossRatio: Optional[float] = None,
+    interceptOnly: bool = False,
   ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Run the "final" matrix factorization scoring algorithm.
     Accepts prescoring's output as its input, as well as the new ratings and note status history.
@@ -1109,6 +1110,9 @@ class MFBaseScorer(Scorer):
       prescoringNoteModelOutput (pd.DataFrame): note parameters.
       prescoringRaterModelOutput (pd.DataFrame): contains both rater parameters and helpfulnessScores.
       ratingPerNoteLossRatio (Optional[float]): optional override for ratingPerNoteLossRatio for MF run
+      interceptOnly (bool): if True, return [noteId, internalNoteIntercept] immediately after MF,
+        skipping pseudoraters, low-diligence reputation MF, and compute_scored_notes (used for
+        auxiliary passes whose caller only retains internalNoteIntercept).
     Returns:
       Tuple[pd.DataFrame, pd.DataFrame]:
         noteScores pd.DataFrame: one row per note contained note scores and parameters.
@@ -1187,6 +1191,9 @@ class MFBaseScorer(Scorer):
         flipFactorsForIdentification=flipFactorsForIdentification,
         run_name=f"{self.get_name()}/final_helpfulness_filtered_mf",
       )
+
+    if interceptOnly:
+      return noteParams[[c.noteIdKey, c.internalNoteInterceptKey]], pd.DataFrame()
 
     if self._saveIntermediateState:
       self.noteParams = noteParams
@@ -1383,6 +1390,7 @@ class MFBaseScorer(Scorer):
       prescoringNoteModelOutput=prescoringNoteModelOutput,
       prescoringRaterModelOutput=prescoringRaterModelOutput,
       prescoringMetaScorerOutput=prescoringMetaScorerOutput,
+      interceptOnly=True,
     )
     logger.info(
       f"noteScoresNoHighVol Summary {self.get_name()}: length ({len(noteScoresNoHighVol)}), cols ({', '.join(noteScoresNoHighVol.columns)})"
@@ -1425,6 +1433,7 @@ class MFBaseScorer(Scorer):
       prescoringNoteModelOutput=prescoringNoteModelOutput,
       prescoringRaterModelOutput=prescoringRaterModelOutput,
       prescoringMetaScorerOutput=prescoringMetaScorerOutput,
+      interceptOnly=True,
     )
     logger.info(
       f"noteScoresNoCorrelated Summary {self.get_name()}: length ({len(noteScoresNoCorrelated)}), cols ({', '.join(noteScoresNoCorrelated.columns)})"
@@ -1443,9 +1452,10 @@ class MFBaseScorer(Scorer):
       noteScoresNoCorrelated[c.noteIdKey] = []
       noteScoresNoCorrelated[c.internalNoteInterceptNoCorrelatedKey] = []
 
-    # Separate population sampled ratings
+    # Separate population sampled ratings (only when this scorer retains the output column).
     if (
-      c.ratingSourceBucketedKey in ratings.columns
+      c.internalNoteInterceptPopulationSampledKey in self._get_note_col_mapping()
+      and c.ratingSourceBucketedKey in ratings.columns
       and (ratings[c.ratingSourceBucketedKey] == c.ratingSourcePopulationSampledValueTsv).sum() > 0
     ):
       populationSampledRatings = ratings[
@@ -1462,6 +1472,7 @@ class MFBaseScorer(Scorer):
         prescoringRaterModelOutput=prescoringRaterModelOutput,
         prescoringMetaScorerOutput=prescoringMetaScorerOutput,
         ratingPerNoteLossRatio=self._populationSampledRatingPerNoteLossRatio,
+        interceptOnly=True,
       )
       logger.info(
         f"noteScoresPopulationSampled Summary {self.get_name()}: length ({len(noteScoresPopulationSampled)}), cols ({', '.join(noteScoresPopulationSampled.columns)})"

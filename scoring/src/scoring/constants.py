@@ -212,6 +212,7 @@ noteSaysTweetIsNotMisleadingKey = "NOT_MISLEADING"
 # Rating Source Bucketed Values
 ratingSourceDefaultValueTsv = "DEFAULT"
 ratingSourcePopulationSampledValueTsv = "POPULATION_SAMPLED"
+ratingSourcePopulationSampledNyhSentValueTsv = "POPULATION_SAMPLED_NYH_SENT"
 
 # Fields Transformed From the Raw Data
 helpfulNumKey = "helpfulNum"

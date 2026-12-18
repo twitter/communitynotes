@@ -187,8 +187,7 @@ def compute_general_helpfulness_scores(
       )
       | (
         pd.isna(helpfulnessScores[c.crhCrnhRatioDifferenceKey])
-        & helpfulnessScores[c.meanNoteScoreKey]
-        >= minMeanNoteScore
+        & (helpfulnessScores[c.meanNoteScoreKey] >= minMeanNoteScore)
       )
     )
     & (helpfulnessScores[c.raterAgreeRatioKey] >= minRaterAgreeRatio)
