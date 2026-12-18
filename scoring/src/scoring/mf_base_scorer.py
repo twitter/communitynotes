@@ -1453,14 +1453,14 @@ class MFBaseScorer(Scorer):
       noteScoresNoCorrelated[c.internalNoteInterceptNoCorrelatedKey] = []
 
     # Separate population sampled ratings (only when this scorer retains the output column).
-    if (
-      c.internalNoteInterceptPopulationSampledKey in self._get_note_col_mapping()
+    populationSampledMask = (
+      ratings[c.ratingSourceBucketedKey].isin(c.populationSampledRatingSourceValuesTsv)
+      if c.internalNoteInterceptPopulationSampledKey in self._get_note_col_mapping()
       and c.ratingSourceBucketedKey in ratings.columns
-      and (ratings[c.ratingSourceBucketedKey] == c.ratingSourcePopulationSampledValueTsv).sum() > 0
-    ):
-      populationSampledRatings = ratings[
-        ratings[c.ratingSourceBucketedKey] == c.ratingSourcePopulationSampledValueTsv
-      ]
+      else None
+    )
+    if populationSampledMask is not None and populationSampledMask.any():
+      populationSampledRatings = ratings[populationSampledMask]
       logger.info(
         f"Total Ratings vs Population Sampled Ratings ({self.get_name()}): {len(ratings)} vs {len(populationSampledRatings)}"
       )
