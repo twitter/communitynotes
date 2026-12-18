@@ -213,6 +213,12 @@ noteSaysTweetIsNotMisleadingKey = "NOT_MISLEADING"
 ratingSourceDefaultValueTsv = "DEFAULT"
 ratingSourcePopulationSampledValueTsv = "POPULATION_SAMPLED"
 ratingSourcePopulationSampledNyhSentValueTsv = "POPULATION_SAMPLED_NYH_SENT"
+populationSampledRatingSourceValuesTsv = frozenset(
+  {
+    ratingSourcePopulationSampledValueTsv,
+    ratingSourcePopulationSampledNyhSentValueTsv,
+  }
+)
 
 # Fields Transformed From the Raw Data
 helpfulNumKey = "helpfulNum"

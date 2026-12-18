@@ -329,7 +329,7 @@ def compute_note_stats(ratings: pd.DataFrame, noteStatusHistory: pd.DataFrame) -
   ratingsToUse.loc[:, c.numRatingsKey] = 1
   ratingsToUse.loc[:, c.numPopulationSampledRatingsKey] = 0
   ratingsToUse.loc[
-    ratings[c.ratingSourceBucketedKey] == c.ratingSourcePopulationSampledValueTsv,
+    ratings[c.ratingSourceBucketedKey].isin(c.populationSampledRatingSourceValuesTsv),
     c.numPopulationSampledRatingsKey,
   ] = 1
   ratingsToUse.loc[:, c.numRatingsLast28DaysKey] = False
@@ -516,7 +516,7 @@ def get_population_sampled_counts_by_rater_sign(raterModelOutput, ratings):
   )
   # Filter to population sampled ratings
   ratingsToUse = ratingsToUse[
-    ratingsToUse[c.ratingSourceBucketedKey] == c.ratingSourcePopulationSampledValueTsv
+    ratingsToUse[c.ratingSourceBucketedKey].isin(c.populationSampledRatingSourceValuesTsv)
   ]
 
   if len(ratingsToUse) == 0:
